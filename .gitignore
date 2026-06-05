@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+models/blobs/
+models/manifests/
+data/*.db
+test.png
+dist/
+build/
+*.spec

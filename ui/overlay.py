@@ -1,0 +1,361 @@
+"""PyQt6 frameless always-on-top chat overlay. Hotkey: Ctrl+Shift+V."""
+from __future__ import annotations
+
+import base64
+import logging
+from typing import Optional
+
+import httpx
+from PyQt6.QtCore import (
+    QObject,
+    QPoint,
+    QThread,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSizePolicy,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from capture.engine import ScreenCapture, is_mostly_black
+from ui.config import CHAT_URL
+
+logger = logging.getLogger(__name__)
+
+_STYLE = """
+QWidget#panel {
+    background-color: rgba(28, 28, 30, 235);
+    border-radius: 12px;
+}
+QTextEdit {
+    background-color: rgba(18, 18, 20, 200);
+    color: #E8E8E8;
+    border: 1px solid rgba(80, 80, 85, 180);
+    border-radius: 6px;
+    font-size: 13px;
+    padding: 6px;
+}
+QLineEdit {
+    background-color: rgba(48, 48, 52, 220);
+    color: #E8E8E8;
+    border: 1px solid rgba(80, 80, 85, 180);
+    border-radius: 6px;
+    font-size: 13px;
+    padding: 6px 10px;
+}
+QLineEdit:focus {
+    border-color: rgba(100, 150, 255, 200);
+}
+QLabel#title {
+    color: #AAAAAA;
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 1px;
+}
+QLabel#status {
+    color: #888888;
+    font-size: 11px;
+}
+QPushButton#close_btn {
+    background: transparent;
+    color: #888888;
+    border: none;
+    font-size: 15px;
+}
+QPushButton#close_btn:hover {
+    color: #FF6060;
+}
+QPushButton#send_btn {
+    background-color: rgba(60, 100, 200, 220);
+    color: #FFFFFF;
+    border: none;
+    border-radius: 6px;
+    font-size: 13px;
+    padding: 6px 16px;
+    min-width: 60px;
+}
+QPushButton#send_btn:hover {
+    background-color: rgba(80, 120, 230, 240);
+}
+QPushButton#send_btn:disabled {
+    background-color: rgba(50, 50, 55, 180);
+    color: #666666;
+}
+"""
+
+
+class _StreamWorker(QObject):
+    """Runs sync httpx streaming in a worker thread; emits tokens to the main thread."""
+
+    token_received = pyqtSignal(str)
+    error_occurred = pyqtSignal(str)
+    finished_ok = pyqtSignal()
+
+    def __init__(self, user_text: str, image_b64: Optional[str]) -> None:
+        super().__init__()
+        self.user_text = user_text
+        self.image_b64 = image_b64
+
+    @pyqtSlot()
+    def run(self) -> None:
+        payload: dict = {"user_text": self.user_text}
+        if self.image_b64:
+            payload["image_b64"] = self.image_b64
+        try:
+            with httpx.Client(timeout=None) as client:
+                with client.stream("POST", CHAT_URL, json=payload) as resp:
+                    if resp.status_code == 503:
+                        self.error_occurred.emit(
+                            "Ollama not reachable — run `ollama serve` first."
+                        )
+                        return
+                    resp.raise_for_status()
+                    for chunk in resp.iter_text():
+                        if chunk:
+                            self.token_received.emit(chunk)
+            self.finished_ok.emit()
+        except httpx.ConnectError:
+            self.error_occurred.emit(
+                "Cannot reach backend — is `uvicorn` running on port 8000?"
+            )
+        except Exception as exc:
+            logger.error("Stream error: %s", exc)
+            self.error_occurred.emit(f"Error: {exc}")
+
+
+class ChatOverlay(QWidget):
+    """Frameless, always-on-top, semi-transparent chat overlay."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._drag_pos: Optional[QPoint] = None
+        self.current_b64: Optional[str] = None
+        self._thread: Optional[QThread] = None
+        self._worker: Optional[_StreamWorker] = None
+        self._setup_window()
+        self._build_ui()
+        self._position_top_center()
+
+    def trigger_capture(self) -> None:
+        """Hide overlay, flush events, wait 150ms for repaint, then capture real screen."""
+        self.hide()
+        QApplication.processEvents()
+        QTimer.singleShot(150, self._do_capture)
+
+    def _do_capture(self) -> None:
+        """Capture screen, update thumbnail, show overlay, focus input."""
+        try:
+            capture = ScreenCapture()
+            qt_b64 = self._try_qt_capture(capture)
+            self.current_b64 = qt_b64 or capture.capture_and_encode()
+            if not self._update_thumbnail(self.current_b64):
+                self.status_label.setText(
+                    "Screenshot captured (preview failed to load) — ask your question"
+                )
+            else:
+                self.screenshot_label.show()
+                self.status_label.setText("Screenshot captured — ask your question")
+        except Exception as exc:
+            logger.error("Capture failed: %s", exc)
+            self.status_label.setText(f"Capture failed: {exc}")
+            self.current_b64 = None
+            self.screenshot_label.clear()
+            self.screenshot_label.hide()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.input_box.setFocus()
+
+    def _setup_window(self) -> None:
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedWidth(500)
+        self.setMinimumHeight(320)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(0)
+
+        panel = QWidget()
+        panel.setObjectName("panel")
+        self.setStyleSheet(_STYLE)
+
+        inner = QVBoxLayout(panel)
+        inner.setContentsMargins(14, 10, 14, 14)
+        inner.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_lbl = QLabel("SCREENCHAT")
+        title_lbl.setObjectName("title")
+        close_btn = QPushButton("✕")
+        close_btn.setObjectName("close_btn")
+        close_btn.setFixedSize(22, 22)
+        close_btn.clicked.connect(self.hide)
+        close_btn.setToolTip("Hide (app stays in tray)")
+        title_row.addWidget(title_lbl)
+        title_row.addStretch()
+        title_row.addWidget(close_btn)
+        inner.addLayout(title_row)
+
+        self.screenshot_label = QLabel()
+        self.screenshot_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.screenshot_label.setMaximumHeight(150)
+        self.screenshot_label.setMinimumHeight(80)
+        self.screenshot_label.hide()
+        inner.addWidget(self.screenshot_label)
+
+        self.status_label = QLabel("Press Ctrl+Shift+V or use tray menu to capture")
+        self.status_label.setObjectName("status")
+        self.status_label.setWordWrap(True)
+        inner.addWidget(self.status_label)
+
+        self.chat_display = QTextEdit()
+        self.chat_display.setReadOnly(True)
+        self.chat_display.setMinimumHeight(180)
+        self.chat_display.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        inner.addWidget(self.chat_display)
+
+        input_row = QHBoxLayout()
+        input_row.setSpacing(6)
+        self.input_box = QLineEdit()
+        self.input_box.setPlaceholderText("Ask about your screen…")
+        self.input_box.returnPressed.connect(self._on_send)
+        self.send_btn = QPushButton("Send")
+        self.send_btn.setObjectName("send_btn")
+        self.send_btn.clicked.connect(self._on_send)
+        input_row.addWidget(self.input_box)
+        input_row.addWidget(self.send_btn)
+        inner.addLayout(input_row)
+
+        outer.addWidget(panel)
+
+    def _position_top_center(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            self.move(geo.center().x() - self.width() // 2, geo.top() + 60)
+
+    def _on_send(self) -> None:
+        text = self.input_box.text().strip()
+        if not text:
+            return
+        self.input_box.clear()
+        self._set_input_enabled(False)
+
+        self.status_label.setText(
+            "Thinking… (llava on CPU can take several minutes for the first reply)"
+        )
+        self.chat_display.append(f"<b>You:</b> {text}")
+        self.chat_display.append("<b>Assistant:</b> ")
+
+        self._thread = QThread(self)
+        self._worker = _StreamWorker(text, self.current_b64)
+        self._worker.moveToThread(self._thread)
+
+        self._thread.started.connect(self._worker.run)
+        self._worker.token_received.connect(self._append_token)
+        self._worker.finished_ok.connect(self._on_stream_done)
+        self._worker.error_occurred.connect(self._on_stream_error)
+        self._worker.finished_ok.connect(self._thread.quit)
+        self._worker.error_occurred.connect(self._thread.quit)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
+
+        self._thread.start()
+
+    def _append_token(self, token: str) -> None:
+        cursor = self.chat_display.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(token)
+        self.chat_display.setTextCursor(cursor)
+        self.chat_display.ensureCursorVisible()
+
+    def _on_stream_done(self) -> None:
+        self.chat_display.append("")
+        self._set_input_enabled(True)
+        self.status_label.setText("Ready — capture again or continue asking")
+
+    def _on_stream_error(self, msg: str) -> None:
+        cursor = self.chat_display.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertHtml(f"<br><span style='color:#FF6060'>[Error] {msg}</span>")
+        self.chat_display.setTextCursor(cursor)
+        self.chat_display.append("")
+        self._set_input_enabled(True)
+        self.status_label.setText("Error — see message above")
+
+    def _set_input_enabled(self, enabled: bool) -> None:
+        self.input_box.setEnabled(enabled)
+        self.send_btn.setEnabled(enabled)
+        if enabled:
+            self.input_box.setFocus()
+
+    def _try_qt_capture(self, capture: ScreenCapture) -> Optional[str]:
+        """PyQt screen grab when available (often fails on Wayland; portal is primary)."""
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return None
+        pixmap = screen.grabWindow(0)
+        if pixmap.isNull() or pixmap.width() == 0 or pixmap.height() == 0:
+            return None
+        qimg = pixmap.toImage().convertToFormat(QImage.Format.Format_RGB888)
+        w, h = qimg.width(), qimg.height()
+        ptr = qimg.bits()
+        ptr.setsize(h * w * 3)
+        from PIL import Image
+
+        pil_img = Image.frombytes("RGB", (w, h), bytes(ptr), "raw", "RGB")
+        if pil_img.getbbox() is None or is_mostly_black(pil_img):
+            return None
+        return capture.encode_image(pil_img)
+
+    def _update_thumbnail(self, b64: str) -> bool:
+        raw = base64.b64decode(b64)
+        pixmap = QPixmap()
+        ok = pixmap.loadFromData(raw)
+        if not ok or pixmap.isNull():
+            return False
+        scaled = pixmap.scaled(
+            480,
+            140,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.screenshot_label.setPixmap(scaled)
+        return True
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton and self._drag_pos is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
+
+    def closeEvent(self, event) -> None:
+        event.ignore()
+        self.hide()
