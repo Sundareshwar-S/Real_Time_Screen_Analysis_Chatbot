@@ -9,13 +9,14 @@ import httpx
 from PyQt6.QtCore import (
     QObject,
     QPoint,
+    QSize,
     QThread,
     Qt,
     QTimer,
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -33,6 +34,9 @@ from ui.config import CHAT_URL
 
 logger = logging.getLogger(__name__)
 
+_GRIP_SIZE = 16
+_TITLE_BAR_HEIGHT = 30
+
 _STYLE = """
 QWidget#panel {
     background-color: rgba(28, 28, 30, 235);
@@ -43,7 +47,7 @@ QTextEdit {
     color: #E8E8E8;
     border: 1px solid rgba(80, 80, 85, 180);
     border-radius: 6px;
-    font-size: 13px;
+    font-size: 15px;
     padding: 6px;
 }
 QLineEdit {
@@ -51,7 +55,7 @@ QLineEdit {
     color: #E8E8E8;
     border: 1px solid rgba(80, 80, 85, 180);
     border-radius: 6px;
-    font-size: 13px;
+    font-size: 15px;
     padding: 6px 10px;
 }
 QLineEdit:focus {
@@ -59,13 +63,18 @@ QLineEdit:focus {
 }
 QLabel#title {
     color: #AAAAAA;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: bold;
     letter-spacing: 1px;
 }
 QLabel#status {
     color: #888888;
+    font-size: 13px;
+}
+QLabel#resize_grip {
+    color: #555555;
     font-size: 11px;
+    padding: 0 2px 2px 0;
 }
 QPushButton#close_btn {
     background: transparent;
@@ -81,7 +90,7 @@ QPushButton#send_btn {
     color: #FFFFFF;
     border: none;
     border-radius: 6px;
-    font-size: 13px;
+    font-size: 15px;
     padding: 6px 16px;
     min-width: 60px;
 }
@@ -93,6 +102,44 @@ QPushButton#send_btn:disabled {
     color: #666666;
 }
 """
+
+
+class LoadingSpinner(QWidget):
+    """Small rotating arc spinner shown while waiting for LLM tokens."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("loading_spinner")
+        self.setFixedSize(18, 18)
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+    def start(self) -> None:
+        self._angle = 0
+        self._timer.start()
+        self.show()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self.hide()
+
+    def _tick(self) -> None:
+        self._angle = (self._angle + 12) % 360
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(100, 150, 255, 220))
+        pen.setWidth(2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        margin = 3
+        rect = self.rect().adjusted(margin, margin, -margin, -margin)
+        painter.drawArc(rect, self._angle * 16, 270 * 16)
+        painter.end()
 
 
 class _StreamWorker(QObject):
@@ -140,9 +187,13 @@ class ChatOverlay(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self._drag_pos: Optional[QPoint] = None
+        self._resize_mode = False
+        self._resize_origin: Optional[QPoint] = None
+        self._resize_start_size: Optional[QSize] = None
         self.current_b64: Optional[str] = None
         self._thread: Optional[QThread] = None
         self._worker: Optional[_StreamWorker] = None
+        self._received_token = False
         self._setup_window()
         self._build_ui()
         self._position_top_center()
@@ -184,8 +235,9 @@ class ChatOverlay(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedWidth(500)
-        self.setMinimumHeight(320)
+        self.setMinimumSize(420, 360)
+        self.resize(580, 520)
+        self.setMouseTracking(True)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -221,14 +273,20 @@ class ChatOverlay(QWidget):
         self.screenshot_label.hide()
         inner.addWidget(self.screenshot_label)
 
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        self.loading_spinner = LoadingSpinner()
+        self.loading_spinner.hide()
+        status_row.addWidget(self.loading_spinner, alignment=Qt.AlignmentFlag.AlignTop)
         self.status_label = QLabel("Press Ctrl+Shift+V or use tray menu to capture")
         self.status_label.setObjectName("status")
         self.status_label.setWordWrap(True)
-        inner.addWidget(self.status_label)
+        status_row.addWidget(self.status_label, stretch=1)
+        inner.addLayout(status_row)
 
         self.chat_display = QTextEdit()
         self.chat_display.setReadOnly(True)
-        self.chat_display.setMinimumHeight(180)
+        self.chat_display.setMinimumHeight(220)
         self.chat_display.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
@@ -246,6 +304,15 @@ class ChatOverlay(QWidget):
         input_row.addWidget(self.send_btn)
         inner.addLayout(input_row)
 
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
+        grip_row.addStretch()
+        resize_grip = QLabel("⋰")
+        resize_grip.setObjectName("resize_grip")
+        resize_grip.setToolTip("Drag to resize")
+        grip_row.addWidget(resize_grip, alignment=Qt.AlignmentFlag.AlignBottom)
+        inner.addLayout(grip_row)
+
         outer.addWidget(panel)
 
     def _position_top_center(self) -> None:
@@ -259,11 +326,9 @@ class ChatOverlay(QWidget):
         if not text:
             return
         self.input_box.clear()
-        self._set_input_enabled(False)
+        self._received_token = False
+        self._set_thinking(True)
 
-        self.status_label.setText(
-            "Thinking… (llava on CPU can take several minutes for the first reply)"
-        )
         self.chat_display.append(f"<b>You:</b> {text}")
         self.chat_display.append("<b>Assistant:</b> ")
 
@@ -283,6 +348,9 @@ class ChatOverlay(QWidget):
         self._thread.start()
 
     def _append_token(self, token: str) -> None:
+        if not self._received_token:
+            self._received_token = True
+            self._hide_spinner()
         cursor = self.chat_display.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         cursor.insertText(token)
@@ -291,7 +359,7 @@ class ChatOverlay(QWidget):
 
     def _on_stream_done(self) -> None:
         self.chat_display.append("")
-        self._set_input_enabled(True)
+        self._set_thinking(False)
         self.status_label.setText("Ready — capture again or continue asking")
 
     def _on_stream_error(self, msg: str) -> None:
@@ -300,14 +368,26 @@ class ChatOverlay(QWidget):
         cursor.insertHtml(f"<br><span style='color:#FF6060'>[Error] {msg}</span>")
         self.chat_display.setTextCursor(cursor)
         self.chat_display.append("")
-        self._set_input_enabled(True)
+        self._set_thinking(False)
         self.status_label.setText("Error — see message above")
 
-    def _set_input_enabled(self, enabled: bool) -> None:
-        self.input_box.setEnabled(enabled)
-        self.send_btn.setEnabled(enabled)
-        if enabled:
+    def _hide_spinner(self) -> None:
+        self.loading_spinner.stop()
+
+    def _set_thinking(self, busy: bool) -> None:
+        self.input_box.setEnabled(not busy)
+        self.send_btn.setEnabled(not busy)
+        if busy:
+            self.status_label.setText(
+                "Thinking… (llava on CPU can take several minutes for the first reply)"
+            )
+            self.loading_spinner.start()
+        else:
+            self._hide_spinner()
             self.input_box.setFocus()
+
+    def _thumbnail_width(self) -> int:
+        return max(self.width() - 40, 200)
 
     def _try_qt_capture(self, capture: ScreenCapture) -> Optional[str]:
         """PyQt screen grab when available (often fails on Wayland; portal is primary)."""
@@ -335,7 +415,7 @@ class ChatOverlay(QWidget):
         if not ok or pixmap.isNull():
             return False
         scaled = pixmap.scaled(
-            480,
+            self._thumbnail_width(),
             140,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
@@ -343,18 +423,80 @@ class ChatOverlay(QWidget):
         self.screenshot_label.setPixmap(scaled)
         return True
 
+    def _in_resize_grip(self, pos: QPoint) -> bool:
+        return (
+            pos.x() >= self.width() - _GRIP_SIZE
+            and pos.y() >= self.height() - _GRIP_SIZE
+        )
+
+    def _in_title_bar(self, pos: QPoint) -> bool:
+        return pos.y() <= _TITLE_BAR_HEIGHT
+
+    def _is_over_button(self, pos: QPoint) -> bool:
+        child = self.childAt(pos)
+        while child is not None and child is not self:
+            if isinstance(child, QPushButton):
+                return True
+            child = child.parentWidget()
+        return False
+
+    def _update_cursor(self, pos: QPoint) -> None:
+        if self._in_resize_grip(pos):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.current_b64 and self.screenshot_label.isVisible():
+            self._update_thumbnail(self.current_b64)
+
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        pos = event.position().toPoint()
+        if self._in_resize_grip(pos):
+            self._resize_mode = True
+            self._resize_origin = event.globalPosition().toPoint()
+            self._resize_start_size = self.size()
+            return
+
+        if self._in_title_bar(pos) and not self._is_over_button(pos):
             self._drag_pos = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             )
+            return
+
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
+        pos = event.position().toPoint()
+
+        if self._resize_mode and self._resize_origin and self._resize_start_size:
+            delta = event.globalPosition().toPoint() - self._resize_origin
+            new_w = max(self.minimumWidth(), self._resize_start_size.width() + delta.x())
+            new_h = max(
+                self.minimumHeight(), self._resize_start_size.height() + delta.y()
+            )
+            self.resize(new_w, new_h)
+            return
+
         if event.buttons() & Qt.MouseButton.LeftButton and self._drag_pos is not None:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
+            return
+
+        self._update_cursor(pos)
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         self._drag_pos = None
+        self._resize_mode = False
+        self._resize_origin = None
+        self._resize_start_size = None
+        self._update_cursor(event.position().toPoint())
+        super().mouseReleaseEvent(event)
 
     def closeEvent(self, event) -> None:
         event.ignore()
