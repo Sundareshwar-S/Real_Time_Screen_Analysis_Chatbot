@@ -16,6 +16,8 @@ from typing import TypedDict
 import mss
 from PIL import Image
 
+from backend.config import CAPTURE_JPEG_QUALITY, CAPTURE_MAX_HEIGHT, CAPTURE_MAX_WIDTH
+
 logger = logging.getLogger(__name__)
 
 
@@ -93,9 +95,10 @@ def _load_image_file(path: Path) -> Image.Image | None:
 
 
 class ScreenCapture:
-    MAX_WIDTH: int = 1024
-    MAX_HEIGHT: int = 1024
-    JPEG_QUALITY: int = 85
+    def __init__(self) -> None:
+        self.max_width = CAPTURE_MAX_WIDTH
+        self.max_height = CAPTURE_MAX_HEIGHT
+        self.jpeg_quality = CAPTURE_JPEG_QUALITY
 
     def capture_and_encode(self, region: Region | None = None) -> str:
         """Capture screen, resize, compress, base64-encode. All in-memory."""
@@ -105,13 +108,15 @@ class ScreenCapture:
     def encode_image(self, img: Image.Image) -> str:
         """Resize and JPEG-encode an existing PIL image."""
         resized = img.copy()
-        resized.thumbnail((self.MAX_WIDTH, self.MAX_HEIGHT), Image.LANCZOS)
+        resized.thumbnail((self.max_width, self.max_height), Image.LANCZOS)
         return self._encode(resized)
 
     def save_debug_jpeg(self, path: str, region: Region | None = None) -> None:
         """Capture, resize, write JPEG to disk. Only method allowed to touch filesystem."""
         img = self._capture_pil(region)
-        img.save(path, format="JPEG", quality=self.JPEG_QUALITY)
+        resized = img.copy()
+        resized.thumbnail((self.max_width, self.max_height), Image.LANCZOS)
+        resized.save(path, format="JPEG", quality=self.jpeg_quality)
 
     def _capture_pil(self, region: Region | None) -> Image.Image:
         """Capture via Wayland-friendly tools first, then mss; reject black frames."""
@@ -119,8 +124,9 @@ class ScreenCapture:
         attempts: list[tuple[str, Image.Image | None]] = []
 
         if wayland:
-            attempts.append(("portal", self._capture_portal()))
+            # grim is fast (stdout); try before slow portal polling.
             attempts.append(("external", self._capture_external()))
+            attempts.append(("portal", self._capture_portal()))
 
         attempts.append(("mss", self._capture_mss(region)))
 
@@ -154,7 +160,6 @@ class ScreenCapture:
             chosen.height,
             _mean_brightness(chosen),
         )
-        chosen.thumbnail((self.MAX_WIDTH, self.MAX_HEIGHT), Image.LANCZOS)
         return chosen
 
     def _capture_mss(self, region: Region | None) -> Image.Image | None:
@@ -215,8 +220,6 @@ class ScreenCapture:
             )
             return None
 
-        # Portal writes to ~/Pictures/Screenshot-*.png on GNOME.
-        # Only accept files created/updated by this request (not prior captures).
         for _ in range(80):
             time.sleep(0.125)
             candidates = [
@@ -239,25 +242,15 @@ class ScreenCapture:
         return None
 
     def _capture_external(self) -> Image.Image | None:
-        """Use desktop tools that work on Wayland (gnome-screenshot/grim/spectacle)."""
+        """Use desktop tools that work on Wayland (grim/gnome-screenshot/spectacle)."""
         if not any(
-            shutil.which(t) for t in ("gnome-screenshot", "grim", "spectacle")
+            shutil.which(t) for t in ("grim", "gnome-screenshot", "spectacle")
         ):
             return None
 
         fd, path = tempfile.mkstemp(suffix=".png")
         os.close(fd)
         try:
-            if shutil.which("gnome-screenshot"):
-                r = subprocess.run(
-                    ["gnome-screenshot", "-f", path],
-                    capture_output=True,
-                    timeout=15,
-                    check=False,
-                )
-                if r.returncode == 0 and os.path.getsize(path) > 0:
-                    return Image.open(path).convert("RGB")
-
             if shutil.which("grim"):
                 r = subprocess.run(
                     ["grim", "-"],
@@ -267,6 +260,16 @@ class ScreenCapture:
                 )
                 if r.returncode == 0 and r.stdout:
                     return Image.open(io.BytesIO(r.stdout)).convert("RGB")
+
+            if shutil.which("gnome-screenshot"):
+                r = subprocess.run(
+                    ["gnome-screenshot", "-f", path],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                if r.returncode == 0 and os.path.getsize(path) > 0:
+                    return Image.open(path).convert("RGB")
 
             if shutil.which("spectacle"):
                 r = subprocess.run(
@@ -290,5 +293,11 @@ class ScreenCapture:
     def _encode(self, img: Image.Image) -> str:
         """JPEG-compress to BytesIO, return base64 UTF-8 string."""
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=self.JPEG_QUALITY)
+        img.save(buf, format="JPEG", quality=self.jpeg_quality)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+# Backward-compatible class attributes for tests referencing ScreenCapture.MAX_WIDTH
+ScreenCapture.MAX_WIDTH = CAPTURE_MAX_WIDTH
+ScreenCapture.MAX_HEIGHT = CAPTURE_MAX_HEIGHT
+ScreenCapture.JPEG_QUALITY = CAPTURE_JPEG_QUALITY

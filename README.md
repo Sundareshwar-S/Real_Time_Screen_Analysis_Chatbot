@@ -36,15 +36,18 @@ cp .env.example .env
 ## First Run
 
 ```bash
-# Pull the vision model into the project-local model store
-export OLLAMA_MODELS=$(pwd)/models
-ollama pull llava:7b
-
-# Start everything (Ollama + FastAPI backend + PyQt6 overlay)
+# Start everything (Ollama + FastAPI backend + PyQt6 overlay).
+# On first run, start.sh downloads llava:7b into ./models/ automatically (one-time, ~4.7 GB).
 ./start.sh
 ```
 
-The script activates the virtualenv automatically if `.venv/` is present, waits for Ollama and the backend to become healthy, then launches the overlay.
+The script activates the virtualenv automatically if `.venv/` is present, starts Ollama with models stored in `./models/`, waits for the backend to become healthy, then launches the overlay. Subsequent starts reuse the same project-local model — no re-download.
+
+If auto-pull fails (e.g. offline), pull manually once:
+
+```bash
+OLLAMA_MODELS="$(pwd)/models" ollama pull llava:7b
+```
 
 ---
 
@@ -127,7 +130,7 @@ python -m ui.main
 | Endpoint | Method | Description |
 |---|---|---|
 | `/chat` | POST | Stream LLM tokens. Body: `{ "user_text": "...", "image_b64": "..." }` |
-| `/health` | GET | Probe Ollama reachability. Returns `{ "ollama": "reachable" \| "unreachable" }` |
+| `/health` | GET | Probe Ollama reachability and model readiness. Returns `{ "ollama": "ready" \| "not_ready" \| "unreachable", "reason": "..." }` |
 | `/history` | GET | Recent persisted turns. Query param: `?limit=N` (default 20, max 200) |
 
 ---
@@ -225,3 +228,13 @@ No other code changes are needed. The FastAPI backend reads `OLLAMA_MODEL` at st
 source .venv/bin/activate
 pytest tests/ -q
 ```
+
+## Latency Benchmark
+
+After `./start.sh` is running with a pulled vision model:
+
+```bash
+python scripts/benchmark_latency.py --warmup
+```
+
+Promotion gates (MLE): TTFT p95 ≤ 15s, end-to-end p95 ≤ 45s, visual QA accuracy ≥ 90% (CPU, warm model).

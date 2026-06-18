@@ -19,14 +19,27 @@ def _check_backend() -> str | None:
     try:
         resp = httpx.get(HEALTH_URL, timeout=3.0)
         data = resp.json()
-        if data.get("ollama") != "reachable":
+        ollama = data.get("ollama")
+        reason = data.get("reason") or ""
+
+        if ollama == "ready":
+            return None
+        if ollama == "not_ready":
+            return (
+                "Ollama is running but the vision model is not ready.\n\n"
+                f"{reason or 'Run ./start.sh to pull the model into ./models and restart.'}"
+            )
+        if ollama == "unreachable":
             return (
                 "Ollama is not reachable.\n\n"
                 "Fix: open a terminal and run:\n"
                 "  export OLLAMA_MODELS=$(pwd)/models\n"
                 "  ollama serve"
             )
-        return None
+        return (
+            "Ollama health check returned an unexpected status.\n\n"
+            f"Status: {ollama}\n{reason}"
+        )
     except httpx.ConnectError:
         return (
             "Cannot reach the FastAPI backend.\n\n"
@@ -45,26 +58,22 @@ def main() -> None:
 
     app = QApplication(sys.argv)
     app.setApplicationName("ScreenChat")
-    # Keep the process alive when the overlay window is hidden.
     app.setQuitOnLastWindowClosed(False)
 
     err = _check_backend()
     if err:
-        QMessageBox.warning(
+        QMessageBox.critical(
             None,
-            "ScreenChat — Backend Warning",
-            f"{err}\n\nThe app will still launch. Fix the issue, then use "
-            "'Capture & Ask' from the tray menu.",
+            "ScreenChat — Model Not Ready",
+            f"{err}\n\nChat will fail until this is fixed.",
         )
 
     overlay = ChatOverlay()
 
-    # HotkeyBridge lives in the main thread; its signal is queued automatically
-    # when emitted from the keyboard library's background thread.
     bridge = HotkeyBridge()
     bridge.capture_triggered.connect(overlay.trigger_capture)
 
-    tray = TrayManager(overlay)  # kept alive via parent QApplication scope
+    tray = TrayManager(overlay)
 
     try:
         import keyboard  # type: ignore[import]

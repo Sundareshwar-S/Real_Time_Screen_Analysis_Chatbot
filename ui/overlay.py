@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from capture.engine import ScreenCapture, is_mostly_black
 from ui.config import CHAT_URL
+from ui.vision import should_send_image
 
 logger = logging.getLogger(__name__)
 
@@ -163,9 +164,11 @@ class _StreamWorker(QObject):
             with httpx.Client(timeout=None) as client:
                 with client.stream("POST", CHAT_URL, json=payload) as resp:
                     if resp.status_code == 503:
-                        self.error_occurred.emit(
-                            "Ollama not reachable — run `ollama serve` first."
-                        )
+                        try:
+                            detail = resp.json().get("detail", "Ollama not ready")
+                        except Exception:
+                            detail = "Ollama not ready — run `ollama pull llava:7b`"
+                        self.error_occurred.emit(detail)
                         return
                     resp.raise_for_status()
                     for chunk in resp.iter_text():
@@ -191,9 +194,14 @@ class ChatOverlay(QWidget):
         self._resize_origin: Optional[QPoint] = None
         self._resize_start_size: Optional[QSize] = None
         self.current_b64: Optional[str] = None
+        self._image_sent_for_capture: bool = False
         self._thread: Optional[QThread] = None
         self._worker: Optional[_StreamWorker] = None
         self._received_token = False
+        self._thinking_elapsed = 0
+        self._thinking_timer = QTimer(self)
+        self._thinking_timer.setInterval(1000)
+        self._thinking_timer.timeout.connect(self._tick_thinking_timer)
         self._setup_window()
         self._build_ui()
         self._position_top_center()
@@ -210,6 +218,7 @@ class ChatOverlay(QWidget):
             capture = ScreenCapture()
             qt_b64 = self._try_qt_capture(capture)
             self.current_b64 = qt_b64 or capture.capture_and_encode()
+            self._image_sent_for_capture = False
             if not self._update_thumbnail(self.current_b64):
                 self.status_label.setText(
                     "Screenshot captured (preview failed to load) — ask your question"
@@ -221,6 +230,7 @@ class ChatOverlay(QWidget):
             logger.error("Capture failed: %s", exc)
             self.status_label.setText(f"Capture failed: {exc}")
             self.current_b64 = None
+            self._image_sent_for_capture = False
             self.screenshot_label.clear()
             self.screenshot_label.hide()
         self.show()
@@ -332,8 +342,17 @@ class ChatOverlay(QWidget):
         self.chat_display.append(f"<b>You:</b> {text}")
         self.chat_display.append("<b>Assistant:</b> ")
 
+        send_image = should_send_image(
+            text,
+            has_image=self.current_b64 is not None,
+            image_sent_for_capture=self._image_sent_for_capture,
+        )
+        image_payload = self.current_b64 if send_image else None
+        if send_image and self.current_b64:
+            self._image_sent_for_capture = True
+
         self._thread = QThread(self)
-        self._worker = _StreamWorker(text, self.current_b64)
+        self._worker = _StreamWorker(text, image_payload)
         self._worker.moveToThread(self._thread)
 
         self._thread.started.connect(self._worker.run)
@@ -358,9 +377,24 @@ class ChatOverlay(QWidget):
         self.chat_display.ensureCursorVisible()
 
     def _on_stream_done(self) -> None:
+        if not self._received_token:
+            cursor = self.chat_display.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            cursor.insertHtml(
+                "<br><span style='color:#FF6060'>[Error] No response from model. "
+                "Check Ollama is running and run: ollama pull llava:7b</span>"
+            )
+            self.chat_display.setTextCursor(cursor)
         self.chat_display.append("")
         self._set_thinking(False)
         self.status_label.setText("Ready — capture again or continue asking")
+
+    def _tick_thinking_timer(self) -> None:
+        self._thinking_elapsed += 1
+        self.status_label.setText(
+            f"Thinking… {self._thinking_elapsed}s "
+            "(first reply on CPU can take 1–2 min)"
+        )
 
     def _on_stream_error(self, msg: str) -> None:
         cursor = self.chat_display.textCursor()
@@ -378,11 +412,14 @@ class ChatOverlay(QWidget):
         self.input_box.setEnabled(not busy)
         self.send_btn.setEnabled(not busy)
         if busy:
+            self._thinking_elapsed = 0
             self.status_label.setText(
-                "Thinking… (llava on CPU can take several minutes for the first reply)"
+                "Thinking… 0s (first reply on CPU can take 1–2 min)"
             )
             self.loading_spinner.start()
+            self._thinking_timer.start()
         else:
+            self._thinking_timer.stop()
             self._hide_spinner()
             self.input_box.setFocus()
 

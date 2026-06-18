@@ -6,7 +6,14 @@ from typing import AsyncIterator, Optional
 
 import httpx
 
-from backend.config import OLLAMA_BASE_URL, OLLAMA_MODEL
+from backend.config import (
+    OLLAMA_BASE_URL,
+    OLLAMA_KEEP_ALIVE,
+    OLLAMA_MODEL,
+    OLLAMA_NUM_CTX,
+    OLLAMA_NUM_PREDICT,
+    OLLAMA_TEMPERATURE,
+)
 from backend.prompt import SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -43,6 +50,28 @@ def build_messages(
     return msgs
 
 
+def build_chat_payload(
+    user_text: str,
+    image_b64: Optional[str],
+    history: list[dict],
+    *,
+    stream: bool = True,
+    keep_alive: Optional[str] = None,
+) -> dict:
+    """Build the Ollama /api/chat JSON body."""
+    return {
+        "model": OLLAMA_MODEL,
+        "messages": build_messages(user_text, image_b64, history),
+        "stream": stream,
+        "keep_alive": keep_alive if keep_alive is not None else OLLAMA_KEEP_ALIVE,
+        "options": {
+            "num_ctx": OLLAMA_NUM_CTX,
+            "num_predict": OLLAMA_NUM_PREDICT,
+            "temperature": OLLAMA_TEMPERATURE,
+        },
+    }
+
+
 async def stream_chat(
     client: httpx.AsyncClient,
     user_text: str,
@@ -57,12 +86,7 @@ async def stream_chat(
     Raises:
         httpx.HTTPStatusError: if Ollama returns a 4xx/5xx before streaming.
     """
-    messages = build_messages(user_text, image_b64, history)
-    payload = {
-        "model": OLLAMA_MODEL,
-        "messages": messages,
-        "stream": True,
-    }
+    payload = build_chat_payload(user_text, image_b64, history, stream=True)
 
     async with client.stream("POST", _CHAT_URL, json=payload) as resp:
         resp.raise_for_status()

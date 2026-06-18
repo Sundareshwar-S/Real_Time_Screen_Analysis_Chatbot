@@ -34,6 +34,7 @@ class HealthResponse(BaseModel):
     status: str
     ollama: str
     model: str
+    reason: Optional[str] = None
 
 
 class HistoryTurnResponse(BaseModel):

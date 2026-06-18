@@ -22,35 +22,147 @@ export PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 # Point Ollama at the project-local model store (portability).
 export OLLAMA_MODELS="$PROJECT_DIR/models"
 
+# Reduce memory use and speed up long-context vision inference when supported.
+export OLLAMA_FLASH_ATTENTION="${OLLAMA_FLASH_ATTENTION:-1}"
+
 # Load env vars from .env (skip lines starting with # and blank lines).
 if [ -f "$PROJECT_DIR/.env" ]; then
     # shellcheck disable=SC2046
     export $(grep -v '^\s*#' "$PROJECT_DIR/.env" | grep -v '^\s*$' | xargs)
 fi
 
+# Resolve relative OLLAMA_MODELS against project root (ollama serve runs from $HOME).
+case "${OLLAMA_MODELS:-}" in
+    ""|./models|models) OLLAMA_MODELS="$PROJECT_DIR/models" ;;
+    ./*) OLLAMA_MODELS="$PROJECT_DIR/${OLLAMA_MODELS#./}" ;;
+    /*) ;; # already absolute — keep as-is
+    *) OLLAMA_MODELS="$PROJECT_DIR/$OLLAMA_MODELS" ;;
+esac
+export OLLAMA_MODELS
+mkdir -p "$OLLAMA_MODELS"
+
 FASTAPI_HOST="${FASTAPI_HOST:-127.0.0.1}"
 FASTAPI_PORT="${FASTAPI_PORT:-8000}"
+OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-http://localhost:11434}"
+OLLAMA_HOST="${OLLAMA_HOST:-${OLLAMA_BASE_URL#http://}}"
+OLLAMA_HOST="${OLLAMA_HOST#https://}"
 
 # ---------------------------------------------------------------------------
-# Start Ollama (skip if already running).
+# Start Ollama (restart if unhealthy — stale cwd on external HDD breaks inference).
 # ---------------------------------------------------------------------------
-if curl -sf "http://localhost:11434/api/tags" > /dev/null 2>&1; then
-    echo "[start.sh] Ollama already running — skipping ollama serve."
+_ollama_model="${OLLAMA_MODEL:-llava:7b}"
+
+_ollama_tags_reachable() {
+    curl -sf "${OLLAMA_BASE_URL}/api/tags" > /dev/null 2>&1
+}
+
+_ollama_model_present() {
+    curl -sf "${OLLAMA_BASE_URL}/api/tags" 2>/dev/null | python3 -c "
+import json, sys
+model = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+models = data.get('models') or []
+names = {m.get('name', '') for m in models}
+base = model.split(':')[0]
+ok = (
+    model in names
+    or base in {n.split(':')[0] for n in names}
+    or any(n.startswith(f'{base}:') for n in names)
+)
+sys.exit(0 if ok else 1)
+" "$_ollama_model"
+}
+
+_ollama_chat_ok() {
+    curl -sf -X POST "${OLLAMA_BASE_URL}/api/chat" \
+        -H "Content-Type: application/json" \
+        -d "{\"model\":\"${_ollama_model}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"stream\":false,\"options\":{\"num_predict\":1}}" \
+        > /dev/null 2>&1
+}
+
+_kill_ollama_on_port() {
+    local pid
+    pid="$(ss -tlnp 2>/dev/null | grep "127.0.0.1:${OLLAMA_HOST##*:}" | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)"
+    if [ -n "$pid" ]; then
+        echo "[start.sh] Stopping stale Ollama (pid ${pid}) on ${OLLAMA_HOST}..."
+        kill "$pid" 2>/dev/null || true
+        sleep 1
+    fi
+}
+
+_ollama_wait_up() {
+    local i
+    for i in $(seq 1 30); do
+        if _ollama_tags_reachable; then
+            return 0
+        fi
+        sleep 1
+        if [ "$((i % 5))" -eq 0 ]; then
+            echo "[start.sh] Waiting for Ollama server... ($i/30)"
+        fi
+    done
+    echo "[start.sh] ERROR: Ollama not reachable at ${OLLAMA_BASE_URL} after 30s."
+    echo "[start.sh] Check that ollama is installed and port ${OLLAMA_HOST##*:} is free."
+    return 1
+}
+
+_ollama_ensure_model() {
+    if _ollama_model_present; then
+        echo "[start.sh] Model ${_ollama_model} found in ${OLLAMA_MODELS}."
+        return 0
+    fi
+    echo "[start.sh] Model ${_ollama_model} not in store — pulling into ${OLLAMA_MODELS} (one-time download)..."
+    if ! OLLAMA_MODELS="$OLLAMA_MODELS" OLLAMA_HOST="$OLLAMA_HOST" ollama pull "$_ollama_model"; then
+        echo "[start.sh] ERROR: Failed to pull ${_ollama_model} into ${OLLAMA_MODELS}."
+        echo "[start.sh] Check your network connection or run manually:"
+        echo "  OLLAMA_MODELS=\"${OLLAMA_MODELS}\" OLLAMA_HOST=\"${OLLAMA_HOST}\" ollama pull ${_ollama_model}"
+        return 1
+    fi
+    if ! _ollama_model_present; then
+        echo "[start.sh] ERROR: Pull finished but ${_ollama_model} is still missing from /api/tags."
+        echo "[start.sh] Model store: ${OLLAMA_MODELS}"
+        return 1
+    fi
+    echo "[start.sh] Model ${_ollama_model} ready in ${OLLAMA_MODELS}."
+    return 0
+}
+
+if _ollama_tags_reachable && _ollama_model_present && _ollama_chat_ok; then
+    echo "[start.sh] Ollama healthy at ${OLLAMA_BASE_URL} — skipping ollama serve."
     OLLAMA_PID=""
 else
-    echo "[start.sh] Starting Ollama..."
-    ollama serve &
+    if _ollama_tags_reachable; then
+        echo "[start.sh] Ollama reachable but model/chat not ready — restarting (store: ${OLLAMA_MODELS})."
+        _kill_ollama_on_port
+    fi
+    # Start from $HOME so llama-server never inherits a stale external-drive cwd.
+    echo "[start.sh] Starting Ollama (models: ${OLLAMA_MODELS}, host: ${OLLAMA_HOST}, cwd: ${HOME:-/tmp})..."
+    (
+        cd "${HOME:-/tmp}"
+        OLLAMA_MODELS="$OLLAMA_MODELS" OLLAMA_HOST="$OLLAMA_HOST" ollama serve
+    ) &
     OLLAMA_PID=$!
-    # Wait up to 10 s for Ollama to become ready.
-    for i in $(seq 1 10); do
-        sleep 1
-        if curl -sf "http://localhost:11434/api/tags" > /dev/null 2>&1; then
-            echo "[start.sh] Ollama ready."
-            break
-        fi
-        echo "[start.sh] Waiting for Ollama... ($i/10)"
-    done
+    _ollama_wait_up || exit 1
+    _ollama_ensure_model || exit 1
+    if ! _ollama_chat_ok; then
+        echo "[start.sh] ERROR: Model ${_ollama_model} is present but chat probe failed on ${OLLAMA_BASE_URL}."
+        echo "[start.sh] Try restarting Ollama or check GPU/RAM availability."
+        exit 1
+    fi
+    echo "[start.sh] Ollama ready at ${OLLAMA_BASE_URL}."
 fi
+
+# Warm-up: load model weights into RAM and keep loaded for the session.
+echo "[start.sh] Warming up model ${_ollama_model}..."
+curl -sf -X POST "${OLLAMA_BASE_URL}/api/chat" \
+    -H "Content-Type: application/json" \
+    -d "{\"model\":\"${_ollama_model}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"stream\":false,\"keep_alive\":-1,\"options\":{\"num_predict\":1}}" \
+    > /dev/null 2>&1 \
+    && echo "[start.sh] Model warm-up complete (keep_alive=-1)." \
+    || echo "[start.sh] Warning: model warm-up failed — first chat may be slow."
 
 # ---------------------------------------------------------------------------
 # Start FastAPI backend (skip if already running on the configured port).

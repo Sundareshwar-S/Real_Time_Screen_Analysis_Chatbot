@@ -61,21 +61,37 @@ def tc():
 
 def test_health_ollama_reachable(tc):
     c, app = tc
-    app.state.http_client.get = AsyncMock(return_value=_ok_tags())
-    resp = c.get("/health")
+    with patch("backend.main.probe_ollama", new=AsyncMock(return_value=("ready", None))):
+        resp = c.get("/health")
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["ollama"] == "reachable"
-    assert "model" in body
+    assert body["ollama"] == "ready"
+    assert body["model"] == "llava:7b"
+    assert body.get("reason") is None
+
+
+def test_health_ollama_not_ready(tc):
+    c, app = tc
+    with patch(
+        "backend.main.probe_ollama",
+        new=AsyncMock(return_value=("not_ready", "Model missing")),
+    ):
+        resp = c.get("/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "degraded"
+    assert body["ollama"] == "not_ready"
+    assert body["reason"] == "Model missing"
 
 
 def test_health_ollama_unreachable(tc):
     c, app = tc
-    app.state.http_client.get = AsyncMock(
-        side_effect=httpx.ConnectError("connection refused")
-    )
-    resp = c.get("/health")
+    with patch(
+        "backend.main.probe_ollama",
+        new=AsyncMock(return_value=("unreachable", "connection refused")),
+    ):
+        resp = c.get("/health")
     assert resp.status_code == 200
     assert resp.json()["ollama"] == "unreachable"
 
@@ -102,13 +118,40 @@ def test_chat_missing_user_text_returns_422(tc):
 
 def test_chat_streams_tokens(tc):
     c, app = tc
-    app.state.http_client.get = AsyncMock(return_value=_ok_tags())
-
-    with patch("backend.main.stream_chat", return_value=_token_gen("Hello", " world")):
-        resp = c.post("/chat", json={"user_text": "hi"})
+    with patch("backend.main.probe_ollama", new=AsyncMock(return_value=("ready", None))):
+        with patch("backend.main.stream_chat", return_value=_token_gen("Hello", " world")):
+            resp = c.post("/chat", json={"user_text": "hi"})
 
     assert resp.status_code == 200
     assert resp.text == "Hello world"
+
+
+def test_chat_returns_503_when_ollama_not_ready(tc):
+    c, app = tc
+    with patch(
+        "backend.main.probe_ollama",
+        new=AsyncMock(return_value=("not_ready", "pull the model")),
+    ):
+        resp = c.post("/chat", json={"user_text": "hi"})
+
+    assert resp.status_code == 503
+    assert resp.json()["ollama"] == "not_ready"
+
+
+def test_chat_yields_error_on_ollama_http_failure(tc):
+    c, app = tc
+
+    async def _fail_gen(*args, **kwargs):
+        resp = httpx.Response(404, request=httpx.Request("POST", "http://test/api/chat"))
+        raise httpx.HTTPStatusError("404", request=resp.request, response=resp)
+        yield ""  # pragma: no cover — makes this an async generator for the patch
+
+    with patch("backend.main.probe_ollama", new=AsyncMock(return_value=("ready", None))):
+        with patch("backend.main.stream_chat", side_effect=_fail_gen):
+            resp = c.post("/chat", json={"user_text": "hi"})
+
+    assert resp.status_code == 200
+    assert resp.text.startswith("[Error]")
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +160,6 @@ def test_chat_streams_tokens(tc):
 
 def test_chat_with_image_passes_image_b64(tc):
     c, app = tc
-    app.state.http_client.get = AsyncMock(return_value=_ok_tags())
     img_b64 = _make_b64_jpeg()
 
     captured: list = []
@@ -126,8 +168,9 @@ def test_chat_with_image_passes_image_b64(tc):
         captured.append(image_b64)
         yield "ok"
 
-    with patch("backend.main.stream_chat", side_effect=_capture):
-        resp = c.post("/chat", json={"user_text": "describe", "image_b64": img_b64})
+    with patch("backend.main.probe_ollama", new=AsyncMock(return_value=("ready", None))):
+        with patch("backend.main.stream_chat", side_effect=_capture):
+            resp = c.post("/chat", json={"user_text": "describe", "image_b64": img_b64})
 
     assert resp.status_code == 200
     assert captured[0] == img_b64
@@ -135,7 +178,6 @@ def test_chat_with_image_passes_image_b64(tc):
 
 def test_chat_without_image_passes_none(tc):
     c, app = tc
-    app.state.http_client.get = AsyncMock(return_value=_ok_tags())
 
     captured: list = []
 
@@ -143,8 +185,9 @@ def test_chat_without_image_passes_none(tc):
         captured.append(image_b64)
         yield "ok"
 
-    with patch("backend.main.stream_chat", side_effect=_capture):
-        resp = c.post("/chat", json={"user_text": "follow-up"})
+    with patch("backend.main.probe_ollama", new=AsyncMock(return_value=("ready", None))):
+        with patch("backend.main.stream_chat", side_effect=_capture):
+            resp = c.post("/chat", json={"user_text": "follow-up"})
 
     assert resp.status_code == 200
     assert captured[0] is None
@@ -156,7 +199,6 @@ def test_chat_without_image_passes_none(tc):
 
 def test_memory_accumulates_across_requests(tc):
     c, app = tc
-    app.state.http_client.get = AsyncMock(return_value=_ok_tags())
 
     histories: list = []
 
@@ -164,9 +206,10 @@ def test_memory_accumulates_across_requests(tc):
         histories.append(list(history))
         yield "answer"
 
-    with patch("backend.main.stream_chat", side_effect=_capture):
-        c.post("/chat", json={"user_text": "first"})
-        c.post("/chat", json={"user_text": "second"})
+    with patch("backend.main.probe_ollama", new=AsyncMock(return_value=("ready", None))):
+        with patch("backend.main.stream_chat", side_effect=_capture):
+            c.post("/chat", json={"user_text": "first"})
+            c.post("/chat", json={"user_text": "second"})
 
     # First request should see empty history
     assert histories[0] == []
