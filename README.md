@@ -117,11 +117,14 @@ python -m ui.main
 | Action | How |
 |---|---|
 | Capture screen + open overlay | `Ctrl+Shift+V` (requires sudo on Linux) or tray → **Capture & Ask** |
+| Crop after capture | Drag a region, then **Apply Crop** (requires a selection). **Use Full Screen** or Esc skips crop. |
 | Ask a question | Type in the input box and press Enter or click Send |
 | Follow-up (no new capture) | Just type — the backend remembers the last 10 turns |
 | Move the overlay | Click-drag anywhere on the panel |
 | Hide overlay | Click ✕ or press Escape — app stays in tray |
 | Quit | Right-click tray icon → **Quit** |
+
+Image quality for capture and crop is controlled via `.env`: `CAPTURE_JPEG_QUALITY` (default 85), `CAPTURE_MAX_WIDTH`, and `CAPTURE_MAX_HEIGHT` (default 1024). Cropping happens on the full-resolution screenshot before JPEG encoding.
 
 ---
 

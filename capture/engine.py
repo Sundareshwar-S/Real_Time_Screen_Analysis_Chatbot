@@ -43,6 +43,18 @@ def is_mostly_black(img: Image.Image, threshold: float = 5.0) -> bool:
     return _mean_brightness(img) < threshold
 
 
+def crop_image(
+    img: Image.Image, left: int, top: int, width: int, height: int
+) -> Image.Image:
+    """Crop a region from img, clamping to image bounds (minimum 1×1)."""
+    w, h = img.size
+    left = max(0, min(left, w - 1))
+    top = max(0, min(top, h - 1))
+    right = max(left + 1, min(left + width, w))
+    bottom = max(top + 1, min(top + height, h))
+    return img.crop((left, top, right, bottom))
+
+
 def _portal_snapshot(pictures_dir: Path) -> dict[Path, float]:
     """Paths and mtimes already present before a portal capture request."""
     snap: dict[Path, float] = {}
@@ -100,9 +112,13 @@ class ScreenCapture:
         self.max_height = CAPTURE_MAX_HEIGHT
         self.jpeg_quality = CAPTURE_JPEG_QUALITY
 
+    def capture_pil(self, region: Region | None = None) -> Image.Image:
+        """Capture screen and return a full-resolution PIL image (no encode)."""
+        return self._capture_pil(region)
+
     def capture_and_encode(self, region: Region | None = None) -> str:
         """Capture screen, resize, compress, base64-encode. All in-memory."""
-        img = self._capture_pil(region)
+        img = self.capture_pil(region)
         return self.encode_image(img)
 
     def encode_image(self, img: Image.Image) -> str:

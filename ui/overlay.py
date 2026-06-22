@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from capture.engine import ScreenCapture, is_mostly_black
 from ui.config import CHAT_URL
+from ui.crop import CropDialog
 from ui.vision import should_send_image
 
 logger = logging.getLogger(__name__)
@@ -213,19 +214,31 @@ class ChatOverlay(QWidget):
         QTimer.singleShot(150, self._do_capture)
 
     def _do_capture(self) -> None:
-        """Capture screen, update thumbnail, show overlay, focus input."""
+        """Capture screen, optional crop, update thumbnail, show overlay, focus input."""
         try:
             capture = ScreenCapture()
-            qt_b64 = self._try_qt_capture(capture)
-            self.current_b64 = qt_b64 or capture.capture_and_encode()
-            self._image_sent_for_capture = False
-            if not self._update_thumbnail(self.current_b64):
-                self.status_label.setText(
-                    "Screenshot captured (preview failed to load) — ask your question"
-                )
+            pil_img = self._capture_pil(capture)
+            crop_result = CropDialog(pil_img).run()
+            if crop_result.cancelled:
+                self.current_b64 = None
+                self._image_sent_for_capture = False
+                self.screenshot_label.clear()
+                self.screenshot_label.hide()
+                self.status_label.setText("Capture cancelled")
             else:
-                self.screenshot_label.show()
-                self.status_label.setText("Screenshot captured — ask your question")
+                self.current_b64 = capture.encode_image(crop_result.pil)
+                self._image_sent_for_capture = False
+                if crop_result.cropped:
+                    capture_status = "Cropped region captured — ask your question"
+                else:
+                    capture_status = "Full screen captured — ask your question"
+                if not self._update_thumbnail(self.current_b64):
+                    self.status_label.setText(
+                        f"{capture_status} (preview failed to load)"
+                    )
+                else:
+                    self.screenshot_label.show()
+                    self.status_label.setText(capture_status)
         except Exception as exc:
             logger.error("Capture failed: %s", exc)
             self.status_label.setText(f"Capture failed: {exc}")
@@ -426,8 +439,19 @@ class ChatOverlay(QWidget):
     def _thumbnail_width(self) -> int:
         return max(self.width() - 40, 200)
 
-    def _try_qt_capture(self, capture: ScreenCapture) -> Optional[str]:
+    def _capture_pil(self, capture: ScreenCapture):
+        """Capture full-resolution PIL image (Qt grab first, then engine fallback)."""
+        from PIL import Image
+
+        qt_img = self._try_qt_capture_pil()
+        if qt_img is not None:
+            return qt_img
+        return capture.capture_pil()
+
+    def _try_qt_capture_pil(self) -> Optional["Image.Image"]:
         """PyQt screen grab when available (often fails on Wayland; portal is primary)."""
+        from PIL import Image
+
         screen = QApplication.primaryScreen()
         if screen is None:
             return None
@@ -438,12 +462,10 @@ class ChatOverlay(QWidget):
         w, h = qimg.width(), qimg.height()
         ptr = qimg.bits()
         ptr.setsize(h * w * 3)
-        from PIL import Image
-
         pil_img = Image.frombytes("RGB", (w, h), bytes(ptr), "raw", "RGB")
         if pil_img.getbbox() is None or is_mostly_black(pil_img):
             return None
-        return capture.encode_image(pil_img)
+        return pil_img
 
     def _update_thumbnail(self, b64: str) -> bool:
         raw = base64.b64decode(b64)
