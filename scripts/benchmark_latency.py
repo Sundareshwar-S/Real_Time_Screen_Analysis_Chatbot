@@ -30,7 +30,9 @@ class EvalCase:
     name: str
     question: str
     expected_keywords: tuple[str, ...]
-    color: tuple[int, int, int]
+    color: tuple[int, int, int] | None = None
+    reject_keywords: tuple[str, ...] = ()
+    fixture_name: str | None = None
 
 
 EVAL_CASES = (
@@ -39,6 +41,13 @@ EVAL_CASES = (
     EvalCase("green_field", "Describe the main color.", ("green",), (60, 160, 80)),
     EvalCase("red_stop", "What color is this?", ("red",), (200, 40, 40)),
     EvalCase("yellow_sun", "What color do you see?", ("yellow",), (240, 210, 50)),
+    EvalCase(
+        "single_cat",
+        "How many distinct photos or images are visible in this picture?",
+        ("one", "single", "1"),
+        reject_keywords=("two photos", "top photo", "bottom photo", "second photo"),
+        fixture_name="single_cat.jpg",
+    ),
 )
 
 
@@ -54,12 +63,27 @@ def _ensure_fixtures() -> dict[str, Path]:
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Path] = {}
     for case in EVAL_CASES:
-        path = FIXTURES_DIR / f"{case.name}.png"
+        if case.fixture_name:
+            path = FIXTURES_DIR / case.fixture_name
+        else:
+            path = FIXTURES_DIR / f"{case.name}.png"
         if not path.exists():
+            if case.color is None:
+                raise FileNotFoundError(
+                    f"Missing fixture for {case.name}: expected {path}. "
+                    "Add the image under tests/fixtures/screenshots/."
+                )
             img = Image.new("RGB", (640, 480), color=case.color)
             img.save(path, format="PNG")
         paths[case.name] = path
     return paths
+
+
+def _case_passes(case: EvalCase, text: str) -> bool:
+    lower = text.lower()
+    if case.reject_keywords and any(kw in lower for kw in case.reject_keywords):
+        return False
+    return any(kw in lower for kw in case.expected_keywords)
 
 
 def _encode_image(path: Path) -> str:
@@ -160,10 +184,18 @@ def main() -> int:
             e2e_samples.append(e2e)
 
             lower = text.lower()
-            if any(kw in lower for kw in case.expected_keywords):
+            if _case_passes(case, text):
                 correct += 1
             else:
-                print(f"FAIL {case.name}: expected one of {case.expected_keywords}, got: {text[:120]!r}")
+                reject_note = (
+                    f", must not contain {case.reject_keywords}"
+                    if case.reject_keywords
+                    else ""
+                )
+                print(
+                    f"FAIL {case.name}: expected one of {case.expected_keywords}"
+                    f"{reject_note}, got: {text[:120]!r}"
+                )
 
         accuracy = correct / len(EVAL_CASES)
         metrics = {

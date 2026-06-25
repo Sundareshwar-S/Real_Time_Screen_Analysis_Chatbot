@@ -50,7 +50,7 @@ OLLAMA_HOST="${OLLAMA_HOST#https://}"
 # ---------------------------------------------------------------------------
 # Start Ollama (restart if unhealthy — stale cwd on external HDD breaks inference).
 # ---------------------------------------------------------------------------
-_ollama_model="${OLLAMA_MODEL:-llava:7b}"
+_ollama_model="${OLLAMA_MODEL:-llama3.2-vision:11b}"
 
 _ollama_tags_reachable() {
     curl -sf "${OLLAMA_BASE_URL}/api/tags" > /dev/null 2>&1

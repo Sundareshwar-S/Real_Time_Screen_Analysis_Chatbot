@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from backend.config import MEMORY_WINDOW_SIZE, OLLAMA_MODEL
 from backend.health import MODEL_PULL_HINT, probe_ollama
+from backend.image_debug import save_last_image
 from backend.ollama_client import stream_chat
 from backend.schemas import ChatRequest, HealthResponse, HistoryTurnResponse
 from db.store import get_recent_turns, init_db, save_turn
@@ -59,6 +60,7 @@ def create_app() -> FastAPI:
             )
 
         history = memory.to_ollama_messages()
+        save_last_image(req.image_b64)
 
         async def token_stream():
             tokens: list[str] = []

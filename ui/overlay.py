@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import (
 )
 
 from capture.engine import ScreenCapture, is_mostly_black
-from ui.config import CHAT_URL
+from ui.config import CHAT_URL, OLLAMA_MODEL
 from ui.crop import CropDialog
 from ui.vision import should_send_image
 
@@ -168,7 +168,7 @@ class _StreamWorker(QObject):
                         try:
                             detail = resp.json().get("detail", "Ollama not ready")
                         except Exception:
-                            detail = "Ollama not ready — run `ollama pull llava:7b`"
+                            detail = f"Ollama not ready — run `ollama pull {OLLAMA_MODEL}`"
                         self.error_occurred.emit(detail)
                         return
                     resp.raise_for_status()
@@ -395,7 +395,7 @@ class ChatOverlay(QWidget):
             cursor.movePosition(cursor.MoveOperation.End)
             cursor.insertHtml(
                 "<br><span style='color:#FF6060'>[Error] No response from model. "
-                "Check Ollama is running and run: ollama pull llava:7b</span>"
+                f"Check Ollama is running and run: ollama pull {OLLAMA_MODEL}</span>"
             )
             self.chat_display.setTextCursor(cursor)
         self.chat_display.append("")

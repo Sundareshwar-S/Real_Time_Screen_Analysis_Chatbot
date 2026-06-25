@@ -115,3 +115,15 @@ def test_crop_from_image_rect_round_trip(rgb_image: Image.Image) -> None:
     rect = ImageRect(left=100, top=50, width=200, height=150)
     cropped = crop_from_image_rect(rgb_image, rect)
     assert cropped.size == (200, 150)
+
+
+def test_crop_encode_round_trip_preserves_size(rgb_image: Image.Image) -> None:
+    """Cropped region survives JPEG encode/decode used by the chat pipeline."""
+    rect = ImageRect(left=50, top=40, width=120, height=90)
+    cropped = crop_from_image_rect(rgb_image, rect)
+    capture = ScreenCapture()
+    b64 = capture.encode_image(cropped)
+    decoded = Image.open(io.BytesIO(base64.b64decode(b64)))
+    assert decoded.size[0] <= ScreenCapture.MAX_WIDTH
+    assert decoded.size[1] <= ScreenCapture.MAX_HEIGHT
+    assert decoded.size == cropped.size

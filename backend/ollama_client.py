@@ -14,6 +14,7 @@ from backend.config import (
     OLLAMA_NUM_PREDICT,
     OLLAMA_TEMPERATURE,
 )
+from backend.image_debug import log_image_payload, vision_user_content
 from backend.prompt import SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -39,10 +40,12 @@ def build_messages(
     Returns:
         Full messages list: [system, *history, current_user_turn]
     """
+    log_image_payload(image_b64)
+
     msgs: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
     msgs.extend(history)
 
-    user_msg: dict = {"role": "user", "content": user_text}
+    user_msg: dict = {"role": "user", "content": vision_user_content(user_text, image_b64)}
     if image_b64:
         user_msg["images"] = [image_b64]
     msgs.append(user_msg)

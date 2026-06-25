@@ -18,6 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from backend.config import OLLAMA_MODEL
 from backend.main import create_app
 from memory.manager import ScreenMemory
 
@@ -67,7 +68,7 @@ def test_health_ollama_reachable(tc):
     body = resp.json()
     assert body["status"] == "ok"
     assert body["ollama"] == "ready"
-    assert body["model"] == "llava:7b"
+    assert body["model"] == OLLAMA_MODEL
     assert body.get("reason") is None
 
 

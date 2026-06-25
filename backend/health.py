@@ -17,6 +17,30 @@ MODEL_PULL_HINT = (
     f"  OLLAMA_MODELS=\"$(pwd)/models\" ollama pull {OLLAMA_MODEL}"
 )
 
+_MLLAMA_UPGRADE_HINT = (
+    f"Model '{OLLAMA_MODEL}' requires a newer Ollama build with mllama support. "
+    "Upgrade Ollama (https://ollama.com/download), then run:\n"
+    f"  OLLAMA_MODELS=\"$(pwd)/models\" ollama pull {OLLAMA_MODEL}\n"
+    "Until then, set OLLAMA_MODEL=llava:7b in .env — prompt guardrails still apply."
+)
+
+
+def _chat_probe_error(chat_resp: httpx.Response) -> str:
+    """Return a user-facing reason when the Ollama chat probe fails."""
+    if chat_resp.status_code == 404:
+        return MODEL_PULL_HINT
+    try:
+        body = chat_resp.json()
+    except ValueError:
+        body = {}
+    err = str(body.get("error", ""))
+    if "mllama" in err.lower() or "unknown model architecture" in err.lower():
+        return _MLLAMA_UPGRADE_HINT
+    if chat_resp.status_code >= 400:
+        detail = err or f"HTTP {chat_resp.status_code}"
+        return f"Ollama /api/chat failed: {detail}"
+    return MODEL_PULL_HINT
+
 
 async def probe_ollama(
     client: httpx.AsyncClient,
@@ -77,6 +101,6 @@ async def probe_ollama(
     if chat_resp.status_code == 404:
         return "not_ready", MODEL_PULL_HINT
     if chat_resp.status_code >= 400:
-        return "not_ready", f"Ollama /api/chat returned HTTP {chat_resp.status_code}"
+        return "not_ready", _chat_probe_error(chat_resp)
 
     return "ready", None
